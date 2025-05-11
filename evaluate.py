@@ -1,37 +1,130 @@
 # evaluate.py
-import sys
-import torch
-import pygame
 import argparse
+import os
 import random
+from collections import Counter
+import numpy as np
+import torch
 from vector2048_env import Vector2048Env
 from ppo2048 import PPOAgent
 from dqn2048 import DQN
 from mpc2048 import mpc_policy
 
-# Configuration
 grid_size = 4
-TILE_SIZE = 120  # pixels per tile
+TILE_SIZE = 120
 WINDOW_SIZE = grid_size * TILE_SIZE
 FPS = 2
 
-# Color mapping for tiles
 TILE_COLORS = {
     0: (205, 193, 180),
     2: (238, 228, 218), 4: (237, 224, 200), 8: (242, 177, 121), 16: (245, 149, 99),
     32: (246, 124, 95), 64: (246, 94, 59), 128: (237, 207, 114), 256: (237, 204, 97),
-    512: (237, 200, 80), 1024: (237, 197, 63), 2048: (237, 194, 46)
+    512: (237, 200, 80), 1024: (237, 197, 63), 2048: (237, 194, 46),
 }
-
-# Text colors
 TEXT_COLOR_LIGHT = (249, 246, 242)
 TEXT_COLOR_DARK = (119, 110, 101)
-
-# Action name mapping for display
 ACTION_NAMES = {0: 'Up', 1: 'Right', 2: 'Down', 3: 'Left'}
 
 
+def load_ppo(path, device):
+    state_dict = torch.load(path, map_location=device, weights_only=True)
+    if any(k.startswith('module.') for k in state_dict.keys()):
+        state_dict = {k.replace('module.', ''): v for k, v in state_dict.items()}
+    hidden_size = state_dict['policy_head.weight'].shape[1]
+    res_ids = [int(k.split('.')[2]) for k in state_dict.keys() if k.startswith('backbone.res_blocks.')]
+    num_res_blocks = (max(res_ids) + 1) if res_ids else 0
+    agent = PPOAgent(
+        grid_size=grid_size, num_envs=1, hidden_size=hidden_size, num_res_blocks=num_res_blocks
+    ).to(device)
+    agent.load_state_dict(state_dict)
+    agent.eval()
+    return agent
+
+
+def evaluate_ppo_batch(agent, num_episodes, max_steps, temperature, device, save_plot=None):
+    """
+    Fast vectorized evaluation over `num_episodes` full games (with legal action masking).
+    """
+    env = Vector2048Env(num_episodes, grid_size=grid_size, device=device)
+    state, done = env.reset()
+    scores = torch.zeros(num_episodes, device=device)
+    finished = torch.zeros(num_episodes, dtype=torch.bool, device=device)
+    final_tiles = torch.zeros(num_episodes, dtype=torch.int64, device=device)
+    steps_taken = torch.zeros(num_episodes, dtype=torch.int64, device=device)
+
+    for _ in range(max_steps):
+        if finished.all():
+            break
+        legal = env.get_legal_actions(state)
+        with torch.no_grad():
+            log_probs, _ = agent(state, legal_actions=legal)
+            if temperature <= 0.0:
+                actions = log_probs.argmax(dim=-1)
+            else:
+                probs = torch.softmax(log_probs / temperature, dim=-1)
+                actions = torch.multinomial(probs, 1).squeeze(-1)
+
+        next_state, rew, step_done = env.step(actions)
+        active = ~finished
+        scores[active] += rew[active]
+        steps_taken[active] += 1
+        newly_done = active & step_done
+        if newly_done.any():
+            final_tiles[newly_done] = next_state[newly_done].view(-1, grid_size * grid_size).max(dim=1)[0]
+            finished[newly_done] = True
+        state = next_state
+
+    # Record any games that hit max_steps
+    still_active = ~finished
+    if still_active.any():
+        final_tiles[still_active] = state[still_active].view(-1, grid_size * grid_size).max(dim=1)[0]
+
+    scores_np = scores.cpu().numpy()
+    tiles_np = final_tiles.cpu().numpy()
+    steps_np = steps_taken.cpu().numpy()
+
+    counter = Counter(int(t) for t in tiles_np)
+    tiles_sorted = sorted(counter.keys())
+    counts = [counter[t] for t in tiles_sorted]
+
+    print(f"\nPPO Evaluation over {num_episodes} episodes (temperature={temperature}):")
+    print(f"  Avg score:    {scores_np.mean():.1f}  (median {np.median(scores_np):.1f}, max {scores_np.max():.1f})")
+    print(f"  Avg steps:    {steps_np.mean():.1f}")
+    for thresh in [512, 1024, 2048, 4096, 8192]:
+        rate = float((tiles_np >= thresh).mean())
+        if rate > 0 or thresh in (1024, 2048, 4096):
+            print(f"  >= {thresh:4d}:      {rate:.1%} ({int((tiles_np >= thresh).sum())}/{num_episodes})")
+    print("  Tile distribution:")
+    for t, c in zip(tiles_sorted, counts):
+        print(f"    {t:5d}: {c:4d} ({c / num_episodes:.1%})")
+
+    if save_plot:
+        import matplotlib.pyplot as plt
+        os.makedirs(os.path.dirname(save_plot) or '.', exist_ok=True)
+        plt.figure(figsize=(8, 4.5))
+        bars = plt.bar([str(t) for t in tiles_sorted], [c / num_episodes * 100 for c in counts], color='#f2b179', edgecolor='#8f7a66')
+        for bar, c in zip(bars, counts):
+            plt.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.5, f"{c}", ha='center', va='bottom', fontsize=9)
+        plt.xlabel('Final Max Tile')
+        plt.ylabel('Percentage of Episodes (%)')
+        plt.title(f'PPO Final Tile Distribution ({num_episodes} episodes, greedy)')
+        plt.tight_layout()
+        plt.savefig(save_plot, dpi=150)
+        plt.close()
+        print(f"  Saved plot to {save_plot}")
+
+
+def render_board(state):
+    grid_arr = state.cpu().numpy()
+    if grid_arr.ndim == 3:
+        grid_arr = grid_arr[0]
+    for row in grid_arr:
+        print(" ".join(f"{int(v):4d}" if v != 0 else "   ." for v in row))
+    print()
+
+
 def draw_board(screen, grid, font):
+    import pygame
     for i in range(grid_size):
         for j in range(grid_size):
             val = grid[i, j]
@@ -40,308 +133,129 @@ def draw_board(screen, grid, font):
             pygame.draw.rect(screen, color, rect)
             pygame.draw.rect(screen, (187, 173, 160), rect, 2)
             if val != 0:
-                text_surf = font.render(str(val), True,
-                                        TEXT_COLOR_DARK if val <= 4 else TEXT_COLOR_LIGHT)
-                text_rect = text_surf.get_rect(center=rect.center)
-                screen.blit(text_surf, text_rect)
+                text_surf = font.render(
+                    str(val), True,
+                    TEXT_COLOR_DARK if val <= 4 else TEXT_COLOR_LIGHT,
+                )
+                screen.blit(text_surf, text_surf.get_rect(center=rect.center))
+
+
+def random_policy(env, state):
+    legal = env.get_legal_actions(state)[0]
+    valid = torch.nonzero(legal, as_tuple=False).squeeze(-1).tolist()
+    return random.choice(valid) if valid else 0
+
+
+def dqn_policy(env, state, net, device):
+    legal = env.get_legal_actions(state)[0]
+    with torch.no_grad():
+        q = net(state.to(device))[0]
+        q = q.masked_fill(~legal, -1e9)
+    return int(q.argmax().item())
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--policy', choices=['ppo','random','mpc','dqn'], default='ppo')
-    parser.add_argument('--ppo-model', type=str, default='models/ppo2048_final.pth', help='Path to trained PPO model file')
-    parser.add_argument('--dqn-model', type=str, help='Path to trained DQN .pth file')
+    parser.add_argument('--policy', choices=['ppo', 'random', 'mpc', 'dqn'], default='ppo')
+    parser.add_argument('--ppo-model', type=str, default='models/ppo2048.pth')
+    parser.add_argument('--dqn-model', type=str, default='models/dqn2048.pth')
+    parser.add_argument('--episodes', type=int, default=1, help='number of episodes (batch eval when >1 for ppo)')
     parser.add_argument('--horizon', type=int, default=3)
     parser.add_argument('--samples', type=int, default=512)
-    parser.add_argument('--device', choices=['cpu','cuda','mps','auto'], default='auto')
-    parser.add_argument('--max-steps', type=int, default=1000)
-    parser.add_argument('--render-mode', choices=['terminal','pygame'], default='terminal')
-    parser.add_argument('--temperature', type=float, default=1.0, help='Temperature for action sampling (0.0 for argmax)')
-    parser.add_argument('--max-tile', type=int, default=2048, help='Tile value that counts as a win')
+    parser.add_argument('--device', choices=['cpu', 'cuda', 'mps', 'auto'], default='auto')
+    parser.add_argument('--max-steps', type=int, default=10000)
+    parser.add_argument('--render-mode', choices=['terminal', 'pygame'], default='terminal')
+    parser.add_argument('--temperature', type=float, default=0.0, help='0.0 for greedy argmax')
+    parser.add_argument('--max-tile', type=int, default=None, help='optional early-stop win tile')
+    parser.add_argument('--save-plot', type=str, default=None, help='optional path for tile distribution plot')
     args = parser.parse_args()
 
-    # Setup device (only CUDA or CPU; ignore MPS)
     if args.device == 'auto':
-        if torch.cuda.is_available():
-            device = torch.device('cuda')
-        else:
-            device = torch.device('cpu')
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     elif args.device == 'mps':
-        print("Warning: MPS not supported, falling back to CPU")
         device = torch.device('cpu')
     else:
         device = torch.device(args.device)
-        
-    env = Vector2048Env(1, grid_size, device)
 
-    # Prepare policies
-    try:
-        if args.policy == 'ppo':
-            from ppo2048 import PPOAgent
-            # Create the PPO agent (compatible with both old and new architecture)
-            try:
-                # Try the new architecture first (default parameters)
-                agent = PPOAgent(grid_size=grid_size, num_envs=1).to(device)
-            except TypeError:
-                # Fall back to the old architecture if needed
-                agent = PPOAgent(grid_size, 1).to(device)
-                
-            # Load model, handling DDP-trained models by removing 'module.' prefix
-            try:
-                state_dict = torch.load(args.ppo_model, map_location=device)
-            except FileNotFoundError:
-                print(f"Error: Model file '{args.ppo_model}' not found.")
-                return
-            except Exception as e:
-                print(f"Error loading model: {e}")
-                return
-                
-            # Check if this is a DDP-trained model (keys have 'module.' prefix)
-            if any(k.startswith('module.') for k in state_dict.keys()):
-                state_dict = {k.replace('module.', ''): v for k, v in state_dict.items()}
-            try:
-                agent.load_state_dict(state_dict)
-            except Exception as e:
-                print(f"Error loading state dict: {e}")
-                return
-            agent.eval()
-        elif args.policy == 'dqn':
-            try:
-                net = DQN(grid_size).to(device)
-                net.load_state_dict(torch.load(args.dqn_model, map_location=device))
-                net.eval()
-            except FileNotFoundError:
-                print(f"Error: Model file '{args.dqn_model}' not found.")
-                return
-            except Exception as e:
-                print(f"Error loading DQN model: {e}")
-                return
-    except Exception as e:
-        print(f"Error initializing policy: {e}")
+    if args.policy == 'ppo' and args.episodes > 1:
+        agent = load_ppo(args.ppo_model, device)
+        evaluate_ppo_batch(agent, args.episodes, args.max_steps, args.temperature, device, args.save_plot)
         return
 
-    # unified eval loop with selectable render mode
-    state, done = env.reset()
-    score = 0.0; step = 0
-    rewards_hist = []
-    max_tiles_hist = []
-    
-    # Variables to track stagnation
-    no_reward_steps = 0
-    stagnation_threshold = 300
-    last_max_tile = 0
-    max_tile_unchanged_steps = 0
-    max_tile_threshold = 1000
-    last_state = None
-    repeated_states = 0
-    repeat_threshold = 100
-    
-    # prepare pygame if needed
-    screen = None
-    font = None
-    header_font = None
-    clock = None
-    if args.render_mode == 'pygame':
-        try:
-            pygame.init()
-            screen = pygame.display.set_mode((WINDOW_SIZE, WINDOW_SIZE))
-            pygame.display.set_caption(f"2048 {args.policy.upper()} ({args.render_mode})")
-            font = pygame.font.SysFont('arial', TILE_SIZE//4, bold=True)
-            header_font = pygame.font.SysFont('arial', TILE_SIZE//6, bold=True)
-            clock = pygame.time.Clock()
-        except pygame.error as e:
-            print(f"Error initializing pygame: {e}")
-            return
-    
-    try:
-        # main stepping loop
-        while not done and step < args.max_steps:
-            # Handle pygame events
-            if args.render_mode == 'pygame':
-                for event in pygame.event.get():
-                    if event.type == pygame.QUIT:
-                        raise KeyboardInterrupt
-                    elif event.type == pygame.KEYDOWN and event.key == pygame.K_q:
-                        raise KeyboardInterrupt
+    env = Vector2048Env(1, grid_size, device)
+    agent = None
+    net = None
+    if args.policy == 'ppo':
+        agent = load_ppo(args.ppo_model, device)
+    elif args.policy == 'dqn':
+        net = DQN(grid_size).to(device)
+        net.load_state_dict(torch.load(args.dqn_model, map_location=device, weights_only=True))
+        net.eval()
 
-            # select action for any policy
+    state, done = env.reset()
+    score = 0.0
+    step = 0
+    screen = font = header_font = clock = None
+    if args.render_mode == 'pygame':
+        import pygame
+        pygame.init()
+        screen = pygame.display.set_mode((WINDOW_SIZE, WINDOW_SIZE))
+        pygame.display.set_caption(f"2048 {args.policy.upper()}")
+        font = pygame.font.SysFont('arial', TILE_SIZE // 4, bold=True)
+        header_font = pygame.font.SysFont('arial', TILE_SIZE // 6, bold=True)
+        clock = pygame.time.Clock()
+
+    try:
+        while not done.item() and step < args.max_steps:
             if args.policy == 'ppo':
+                legal = env.get_legal_actions(state)
                 with torch.no_grad():
-                    # Try the new interface first
-                    try:
-                        action, _, _, _ = agent.get_action_and_value(state)
-                    except (AttributeError, TypeError):
-                        # Fall back to old interface
-                        logits, _ = agent(state)
-                        # Use temperature sampling instead of argmax for exploration
-                        if args.temperature <= 0.0:
-                            # Greedy (argmax) selection
-                            action = torch.argmax(logits[0])
-                        else:
-                            # Temperature sampling
-                            probs = torch.softmax(logits[0] / args.temperature, dim=0)
-                            action = torch.multinomial(probs, 1)[0]
+                    log_probs, _ = agent(state, legal_actions=legal)
+                    if args.temperature <= 0.0:
+                        action = log_probs[0].argmax()
+                    else:
+                        probs = torch.softmax(log_probs[0] / args.temperature, dim=0)
+                        action = torch.multinomial(probs, 1)[0]
             elif args.policy == 'dqn':
                 action = dqn_policy(env, state, net, device)
             elif args.policy == 'mpc':
                 action = mpc_policy(env, state, args.horizon, args.samples, device)
             else:
                 action = random_policy(env, state)
-            # convert to Python int and get name
+
             action_val = action.item() if isinstance(action, torch.Tensor) else int(action)
             action_name = ACTION_NAMES.get(action_val, str(action_val))
-            # step env
             state, reward, done = env.step(torch.tensor([action_val], dtype=torch.int64, device=device))
             step += 1
             score += float(reward.item())
-            rewards_hist.append(float(reward.item()))
             maxt = int(state.max().item())
-            max_tiles_hist.append(maxt)
-            
-            # Track stagnation metrics
-            if reward.item() == 0:
-                no_reward_steps += 1
-            else:
-                no_reward_steps = 0
-            
-            if maxt == last_max_tile:
-                max_tile_unchanged_steps += 1
-            else:
-                max_tile_unchanged_steps = 0
-                last_max_tile = maxt
-            
-            # Check for repeated states
-            if last_state is not None and torch.all(state == last_state):
-                repeated_states += 1
-            else:
-                repeated_states = 0
-            last_state = state.clone()
-            
-            # Exit if stagnating (no progress)
-            stagnating = (no_reward_steps >= stagnation_threshold or 
-                         max_tile_unchanged_steps >= max_tile_threshold or
-                         repeated_states >= repeat_threshold)
-            if stagnating:
-                print(f"Detected stagnation after {step} steps. Terminating early.")
-                break
-            
-            # Terminate early if we reached the desired max tile
-            if args.max_tile is not None and maxt >= args.max_tile:
-                done = True
-            
-            # render
+
             if args.render_mode == 'terminal':
-                print("\033[H\033[J", end="")
-                header = (
+                print(
                     f"{args.policy.upper()} | Step {step} | Action {action_name}({action_val}) "
                     f"| Score {int(score)} | Reward {int(reward.item())} | Max {maxt}"
                 )
-                print(header)
                 render_board(state)
             else:
-                screen.fill((187,173,160))
-                # draw the game grid first
-                grid = state.cpu().numpy()[0] if state.ndim==3 else state.cpu().numpy()
-                draw_board(screen, grid, font)
-                # then overlay the header text on top
-                header = (
-                    f"{args.policy.upper()} | Step {step} | Action {action_name}({action_val}) "
-                    f"| Score {int(score)} | Reward {int(reward.item())} | Max {maxt}"
-                )
-                surf = header_font.render(header, True, TEXT_COLOR_DARK)
-                screen.blit(surf, (10, 10))
+                import pygame
+                for event in pygame.event.get():
+                    if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_q):
+                        raise KeyboardInterrupt
+                screen.fill((187, 173, 160))
+                draw_board(screen, state.cpu().numpy()[0], font)
+                header = f"{args.policy.upper()} | Step {step} | {action_name} | Score {int(score)} | Max {maxt}"
+                screen.blit(header_font.render(header, True, TEXT_COLOR_DARK), (10, 10))
                 pygame.display.flip()
                 clock.tick(FPS)
-    except KeyboardInterrupt:
-        print("\nGame interrupted by user.")
-    except Exception as e:
-        print(f"\nError during game: {e}")
+
+            if args.max_tile is not None and maxt >= args.max_tile:
+                break
     finally:
-        # end-of-game message before cleanup
-        # determine win vs. loss vs. max-step
-        final_max = int(state.max().item())
-        if args.render_mode == 'terminal':
-            if final_max >= args.max_tile:
-                print(f"Congratulations! You won by reaching a {args.max_tile} tile!")
-            elif done:
-                print("Game over: no more moves available.")
-            else:
-                print(f"Stopped after max steps ({args.max_steps}).")
-        elif screen is not None:  # Check if pygame was initialized
-            # display message overlay on pygame
-            if final_max >= args.max_tile:
-                msg = f"Congratulations! Reached {args.max_tile}!"
-            elif done:
-                msg = "Game over: no more moves!"
-            else:
-                msg = f"Stopped after max steps ({args.max_steps})"
-            try:
-                # render overlay for 2 seconds
-                overlay = header_font.render(msg, True, TEXT_COLOR_DARK)
-                rect = overlay.get_rect(center=(WINDOW_SIZE//2, TILE_SIZE//2))
-                screen.blit(overlay, rect)
-                pygame.display.flip()
-                pygame.time.wait(2000)
-            except pygame.error:
-                pass  # Ignore pygame errors during cleanup
-        
-        # cleanup
         if args.render_mode == 'pygame':
-            try:
-                pygame.quit()
-            except pygame.error:
-                pass
-        
-        try:
-            # save stats plots
-            import matplotlib.pyplot as plt
-            plt.figure()
-            plt.plot(rewards_hist)
-            plt.title(f"{args.policy.upper()} Reward per Step")
-            plt.xlabel("Step")
-            plt.ylabel("Reward")
-            plt.savefig(f"plots/{args.policy}_reward_plot.png")
-            plt.close()
-            
-            plt.figure()
-            plt.plot(max_tiles_hist)
-            plt.title(f"{args.policy.upper()} Max Tile per Step")
-            plt.xlabel("Step")
-            plt.ylabel("Max Tile")
-            plt.savefig(f"plots/{args.policy}_maxtile_plot.png")
-            plt.close()
-        except Exception as e:
-            print(f"Error saving plots: {e}")
+            import pygame
+            pygame.quit()
+        print(f"Finished: steps={step}, score={int(score)}, max_tile={int(state.max().item())}")
 
 
-# Entry point for script mode (moved to bottom after helper functions)
-
-# Print a 4x4 board to the terminal
-
-def render_board(state):
-    grid_arr = state.cpu().numpy()
-    # if batch dimension present, take first board
-    if grid_arr.ndim == 3:
-        grid_arr = grid_arr[0]
-    grid = grid_arr
-    for row in grid:
-        # row is a 1D array of ints
-        print(" ".join(f"{int(v):4d}" if v != 0 else "   ." for v in row))
-    print()
-
-# Random policy: uniform random choice
-
-def random_policy(env, state):
-    return random.randrange(4)
-
-# DQN policy: greedy from trained Q-network
-
-def dqn_policy(env, state, net, device):
-    s = state.unsqueeze(0).to(device)
-    with torch.no_grad():
-        q = net(s)
-    return int(q.argmax(dim=1).item())
-
-# Entry point for script mode
 if __name__ == '__main__':
-    main() 
+    main()

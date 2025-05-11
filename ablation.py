@@ -57,33 +57,23 @@ def main():
     # Define conditions: (name, constructor, compiled)
     conditions = []
     # CPU LUT
-    conditions.append(("LUT-CPU", lambda: Vector2048Env(batch_size, 4, torch.device('cpu')), False))
+    conditions.append(("LUT-CPU", lambda: Vector2048Env(batch_size, 4, torch.device('cpu'), use_triton=False), False))
     if 'cuda' in device_types:
         # GPU LUT
-        conditions.append(("LUT-GPU", lambda: Vector2048Env(batch_size, 4, torch.device('cuda')), False))
+        conditions.append(("LUT-GPU", lambda: Vector2048Env(batch_size, 4, torch.device('cuda'), use_triton=False), False))
         # GPU Triton
-        conditions.append(("Triton-GPU", lambda: Vector2048Env(batch_size, 4, torch.device('cuda')), False))
+        conditions.append(("Triton-GPU", lambda: Vector2048Env(batch_size, 4, torch.device('cuda'), use_triton=True), False))
         # compiled variants
-        conditions.append(("LUT-GPU-COMP", lambda: Vector2048Env(batch_size, 4, torch.device('cuda')), True))
-        conditions.append(("Triton-GPU-COMP", lambda: Vector2048Env(batch_size, 4, torch.device('cuda')), True))
+        conditions.append(("LUT-GPU-COMP", lambda: Vector2048Env(batch_size, 4, torch.device('cuda'), use_triton=False), True))
+        conditions.append(("Triton-GPU-COMP", lambda: Vector2048Env(batch_size, 4, torch.device('cuda'), use_triton=True), True))
 
     print("\n=== Environment Ablation Study ===")
     # prepare for plotting
     cond_names = []
     avg_times = []
     for name, constructor, compiled in conditions:
-        # extract use_triton flag and device from a quick env instance
-        env = constructor()
-        use_triton = env.use_triton
-        device = env.device
-        # build new constructor capturing flags
-        def make_env(use_triton=use_triton, device=device):
-            e = Vector2048Env(batch_size, 4, device)
-            e.use_triton = use_triton
-            return e
-
         print(f"\n-- {name}{' [compiled]' if compiled else ''} --")
-        avg = benchmark(make_env, name, episodes, rollout_length, compiled)
+        avg = benchmark(constructor, name, episodes, rollout_length, compiled)
         cond_names.append(name + (' [C]' if compiled else ''))
         avg_times.append(avg)
 

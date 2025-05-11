@@ -4,7 +4,11 @@ import random
 import matplotlib.pyplot as plt
 from collections import Counter
 from vector2048_env import Vector2048Env
-from tqdm import tqdm
+try:
+    from tqdm import tqdm
+except ImportError:
+    def tqdm(it, **kwargs):
+        return it
 from multiprocessing import Pool, cpu_count
 import platform
 

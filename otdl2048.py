@@ -4,7 +4,11 @@ torch._dynamo.config.suppress_errors = True
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.tensorboard import SummaryWriter
-from tqdm import trange
+try:
+    from tqdm import trange
+except ImportError:
+    def trange(*args, **kwargs):
+        return range(*args)
 from vector2048_env import Vector2048Env
 import random
 import numpy as np
@@ -84,17 +88,16 @@ class NTupleNetwork:
 
 def select_action(net, state, env, device):
     """
-    Choose action by evaluating afterstates.
-    state: torch.Tensor shape (grid_size, grid_size)
-    env: Vector2048Env instance (will use _move without spawning tiles)
+    Choose legal action maximizing immediate merge reward + afterstate value.
     """
     best_val = -float('inf')
     best_act = 0
     x = state.unsqueeze(0)  # shape (1,grid,grid)
     for a in range(4):
-        # compute afterstate (no spawn) via private _move
-        after, _ = env._move(x, a)
-        val = net.value(after)[0].item()
+        after, rew = env._move(x, a)
+        if torch.equal(after, x):
+            continue
+        val = rew[0].item() + net.value(after)[0].item()
         if val > best_val:
             best_val = val
             best_act = a
@@ -132,8 +135,6 @@ def main():
     # Agent
     net = NTupleNetwork(grid_size=4, tuple_count=tuple_count,
                         tuple_length=tuple_length, init_value=init_value)
-    if distributed:
-        net = DDP(net)
 
     rank0 = not distributed or local_rank == 0
     if rank0:

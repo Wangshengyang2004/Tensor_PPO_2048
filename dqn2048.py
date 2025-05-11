@@ -11,7 +11,11 @@ import os
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.tensorboard import SummaryWriter
-from tqdm import trange
+try:
+    from tqdm import trange
+except ImportError:
+    def trange(*args, **kwargs):
+        return range(*args)
 
 # Neural network for Q-value approximation
 class DQN(nn.Module):
@@ -111,7 +115,7 @@ def main():
     num_episodes = 500
     max_steps = 500  # shorter horizon to limit stale data
     batch_size = 128
-    replay_capacity = 10000
+    replay_capacity = 100000
     gamma = 0.99
     eps_start = 1.0
     eps_end = 0.1
@@ -170,11 +174,15 @@ def main():
         # track cumulative rewards per board
         total_reward = torch.zeros(num_envs, device=device)
         for t in range(max_steps):
-            # compute Q-values and select actions ε-greedy in batch
+            # compute Q-values and select legal actions ε-greedy in batch
+            legal = env.get_legal_actions(state)
             q_vals = policy_net(state.to(device))               # (num_envs,4)
+            any_legal = legal.any(dim=1, keepdim=True)
+            safe_legal = torch.where(any_legal, legal, torch.ones_like(legal))
+            greedy_actions = q_vals.masked_fill(~safe_legal, -1e9).argmax(dim=1)
+            rand_scores = torch.rand(num_envs, 4, device=device).masked_fill(~safe_legal, -1.0)
+            random_actions = rand_scores.argmax(dim=1)
             rand = torch.rand(num_envs, device=device)
-            greedy_actions = q_vals.argmax(dim=1)
-            random_actions = torch.randint(0, 4, (num_envs,), device=device)
             actions = torch.where(rand < eps, random_actions, greedy_actions)
             # step all boards
             next_states, rewards, dones = env.step(actions)
